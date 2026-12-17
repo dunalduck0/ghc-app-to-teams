@@ -1,0 +1,7 @@
+config.json
+*.local.json
+*.dpapi
+enabled
+.env*
+*.log
+node_modules/
