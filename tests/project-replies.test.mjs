@@ -90,7 +90,7 @@ test("gate and transport diagnostics contain only fixed codes, including on fail
         event("user.message", { ...direct, transformedContent: `${marker}\n${direct.content}` });
         event("assistant.turn_start", { turnId: "0" });
         message("0", { originatingMessageId: "wrong" });
-        message("0", { content: "Credentials: synthetic" });
+        message("0", { content: "<system_notification>Not chat</system_notification>" });
         message("0");
         message("0");
     };
@@ -112,7 +112,7 @@ test("parented direct replies require matching origin and exact live Project sco
         message("1", { content: "Wrong turn." });
         message("0", {}, { agentId: "child" });
         message("0", {}, { checkpoint: true });
-        message("0", { content: "Credentials: synthetic" });
+        message("0", { content: "<assistant_reasoning>Not chat</assistant_reasoning>" });
         message("0");
         event("system.notification", { content: "Child finished." });
         message("0", { content: "Internal report." });

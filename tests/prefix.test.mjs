@@ -21,7 +21,7 @@ async function simulate(text, { coordinator = false, publish = false, remote = f
     const emit = observe(() => 1, () => scope(id, metadata, config), async part => {
         output.push(part);
         if (changeRepo) workspace.repository = "example-owner/other";
-    }, id, config);
+    }, id, config, () => {});
     const timestamp = new Date(Date.now() + 1).toISOString();
     const event = (type, data) => emit({ type, timestamp, id: type, data });
     if (!publish) event("user.message", { source: "user", messageId: "user", content: "Input" });
@@ -58,7 +58,7 @@ test("the prefix counts toward the limit on every chunk, including at a surrogat
     assert.ok(chunks.every(part => part.length <= 3500 && part.isWellFormed() && part.startsWith(prefix)));
     assert.equal(chunks.map(part => part.slice(prefix.length)).join(""), text);
     assert.deepEqual(await simulate(exact + "example-owner/old: Done.", { repo }), [prefix + exact, prefix + "Done."]);
-    assert.deepEqual(await simulate(exact + "A".repeat(100), { repo }), []);
+    assert.deepEqual(await simulate(exact + "A".repeat(100), { repo }), [prefix + exact, prefix + "A".repeat(100)]);
     assert.equal((await simulate(text, { repo, changeRepo: true })).length, 1);
 });
 
@@ -66,8 +66,49 @@ test("scope and sensitive-content gates still apply", async () => {
     for (const options of [{ remote: true }, { host: "github.com.example" }, { repo: "other/repo" }, { publish: true }]) {
         assert.deepEqual(await simulate("example-owner/demo: Ready.", options), []);
     }
-    assert.deepEqual(await simulate("GHC app: example-owner/other: password: example"), []);
-    assert.deepEqual(await simulate("example-owner/Hello_World: ```js\ncode\n```"), []);
+    assert.deepEqual(await simulate("GHC app: example-owner/other: password: example"), ["example-owner/Hello_World: password: [redacted]"]);
+    assert.deepEqual(await simulate("example-owner/Hello_World: ```js\ncode\n```"), ["example-owner/Hello_World: ```js\ncode\n```"]);
+});
+
+test("ordinary visible Markdown, code, links, identifiers and discussion survive every send path", async () => {
+    const examples = [
+        "> Hello!\n\n**Ready** < 5 & 7 > 2; `x = y`",
+        "```js\nconst ok = (a, b) => a < b && b > 0;\nconsole.log(ok(1, 2));\n```",
+        "[Docs](https://example.invalid/guide?q=help&page=2) and https://example.invalid/path",
+        "Discuss confidential topics, passwords, API keys, authorization, credentials and token rotation.",
+        "Use the `password` setting. Bearer tokens expire. An API token is required.",
+        "Revision " + "abcdef0123456789".repeat(4), "!!!",
+    ];
+    for (const text of examples) {
+        assert.deepEqual(await simulate(text, { coordinator: true }), [`example-owner/demo: ${text}`]);
+        assert.deepEqual(await simulate(text, { coordinator: true, publish: true }), [`example-owner/demo: ${text}`]);
+    }
+});
+
+test("credential masking runs before splitting and never passes synthetic secrets to the sink", async () => {
+    const secret = "SyntheticOnly" + "7".repeat(24);
+    const callback = "https://example.invalid/run?sv=1&sig=" + secret;
+    for (const value of [
+        callback, `WEBHOOK_URL=${callback}`, `Authorization: Bearer ${secret}`, `Basic ${secret}`, `--password '${secret}'`,
+        `const apiKey = "${secret}";`, `{"access_token":"${secret}"}`, `password is ${secret}`,
+        `**Password**: ${secret}`, `MY_CLIENT_SECRET=${secret}`, `Cookie: sid=${secret}`, `dbPassword="${secret}"`,
+        `https://demo:${secret}@example.invalid/path`, `https://example.invalid/?%74oken=${secret}`,
+        "ghp" + "_" + secret, "eyJ" + secret + ".eyJ" + secret + "." + secret,
+        `-----BEGIN PRIVATE KEY-----\n${secret}\n-----END PRIVATE KEY-----`,
+    ]) {
+        const output = await simulate(`Before\n${value}\nAfter`, { coordinator: true });
+        assert.equal(output.length, 1);
+        assert.ok(output[0].includes("Before") && output[0].includes("[redacted]") && output[0].endsWith("After"));
+        assert.ok(!output[0].includes("SyntheticOnly"));
+    }
+    const long = "x".repeat(3465) + " " + callback;
+    const result = await simulate(long, { coordinator: true, publish: true });
+    assert.deepEqual(result, [`example-owner/demo: ${"x".repeat(3465)} [redacted]`]);
+    for (const text of [`password:\n${secret}`, `token is\n${secret}`, `<password>${secret}</password>`,
+        `-----BEGIN PRIVATE KEY-----\n${secret}`,
+        `<system_notification>${secret}</system_notification>`, `token\u200b=${secret}`]) {
+        assert.deepEqual(await simulate(text), []);
+    }
 });
 
 test("local settings require explicit, valid scope selections", async () => {

@@ -50,13 +50,13 @@ Edit and save as UTF-8. Replace the empty `environmentId` with the environment G
 }
 ```
 
-The example is synthetic. Replace **all** three values. Team and channel are set in the flow, never in the JSON. Install just the three runtime files in the personal extensions directory (adjust the base directory if your host uses a custom Copilot config location):
+The example is synthetic. Replace **all** three values. Team and channel are set in the flow, never in the JSON. Install just the four runtime files in the personal extensions directory (adjust the base directory if your host uses a custom Copilot config location):
 
 ```powershell
 $extension = Join-Path $HOME '.copilot\extensions\ghc-app-to-teams'
 if (Test-Path -LiteralPath $extension) { throw 'Review the existing installation first.' }
 New-Item -ItemType Directory -Path $extension | Out-Null
-Copy-Item -LiteralPath .\extension.mjs, .\policy.mjs, .\alerts.ps1 -Destination $extension
+Copy-Item -LiteralPath .\extension.mjs, .\visible-text.mjs, .\policy.mjs, .\alerts.ps1 -Destination $extension
 $helper = Join-Path $extension 'alerts.ps1'
 & $helper Status
 ```
@@ -93,11 +93,14 @@ Disable does not recall an in-flight request or delete protected settings. To ch
 - **Rejected before TEST:** `& $helper Diagnose` prompts privately and returns only fixed route labels, segment classes and flags. It does not store input, read the clipboard or make a request. Share only that diagnostic line, never the callback. A malformed, unsigned, legacy or unsupported endpoint is rejected rather than redirected.
 - **Attempted but no message:** check `& $helper Status`, the flow's run history, trigger condition and Teams action. An interrupted or rejected test consumes its attempt. Do not retry an uncertain request. Do not share run inputs or outputs.
 - **Missing replies:** check the extension is running, local config is valid, the scope matches, and the session was reloaded. Remote sessions, ambiguous metadata, subagents, notifications, user prompts, tool results, attachments and hidden reasoning are excluded. Direct Project turns with a telemetry parent require a host-added app marker, idle submission and matching reply origin IDs. Queued or steered parented inputs are skipped. Only a confirmed top-level `publish_chat_update` can produce unattended alerts from the configured Project. SDK event differences can cause messages to be skipped.
-- **Filtering and delivery:** likely credentials, code, addresses, most URLs and some other patterns suppress a whole reply. Inline code may be omitted. Inputs above 70,000 UTF-16 units are skipped. Other long messages split into TextBlocks of at most 3,500 units including the `<owner>/<repo>: ` prefix. Deduplication is in memory per run. There is no durable queue, retry or delivery guarantee. Session shutdown, timeouts and permission denials can drop alerts.
+- **Visible text:** blockquotes, code, links, punctuation, long identifiers and discussion of sensitive topics can reach the channel as plain text. The flow escapes HTML; it does not render Markdown. Review the channel audience before enabling or updating, especially if replies contain private code or links.
+- **Credential filtering:** before splitting, the extension replaces recognized signed links, authorization material, common tokens, password assignments and private key blocks with `[redacted]`. It may mask the rest of a line when the end of a value is uncertain, or skip the reply for ambiguous multiline credentials or internal markers. It can miss unlabeled or unfamiliar secrets and can redact harmless examples. Never rely on it to make private information safe to share.
+- **Delivery:** inputs above 70,000 UTF-16 units are skipped. Other long messages split into TextBlocks of at most 3,500 units including the `<owner>/<repo>: ` prefix. Deduplication is in memory per run. There is no durable queue, retry or delivery guarantee. Session shutdown, timeouts and permission denials can drop alerts.
 
 ## Change history
 
-- **Direct Project reply fix:** A host-added notification in transformed input no longer suppresses an otherwise verified direct reply. The extension requires one app marker with a UUID and revision for these parented turns. Typed markers, actual notification events and forwarded prompts still do not qualify. Fixed diagnostic codes distinguish skipped replies from helper failures without logging content or IDs. `delivery-helper-ok` indicates helper success, not Teams receipt. To update an existing installation from the initial release, replace only `policy.mjs` and reload extensions.
+- **Visible reply filtering:** Replaced blanket formatting and keyword exclusions with credential redaction before chunking. To upgrade from either earlier version, review the expanded content scope, copy `visible-text.mjs` first and then replace `policy.mjs` in your existing installation. Reload extensions. The flow and stored settings need no changes.
+- **Direct Project reply fix:** A host-added notification in transformed input no longer suppresses an otherwise verified direct reply. The extension requires one app marker with a UUID and revision for these parented turns. Typed markers, actual notification events and forwarded prompts still do not qualify. Fixed diagnostic codes distinguish skipped replies from helper failures without logging content or IDs. `delivery-helper-ok` indicates helper success, not Teams receipt.
 - **Initial release:** Included support for parented Project input and multi-turn correlation, confirmed unattended Project publications, per-chunk repository labels and signed Power Automate callbacks with or without a numeric CU route.
 
 ## Offline tests

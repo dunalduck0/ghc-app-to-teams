@@ -1,5 +1,6 @@
 import { win32 } from "node:path";
 import { createHash } from "node:crypto";
+import { visibleText } from "./visible-text.mjs";
 
 const namePattern = /^(?!\.{1,2}$)[a-z0-9_.-]{1,100}$/i;
 const existingLabels = /^(?:(?:GHC app|[a-z0-9-]{1,39}\/[a-z0-9_.-]{1,100}):\s*)+/i;
@@ -48,27 +49,8 @@ export async function scope(id, metadata, settings) {
     return { key: `${id}:${root}`, slug: `${owner}/${name}` };
 }
 
-// Reject the entire reply for suspect content, before splitting or removing formatting.
-const unsafe = [
-    /[\p{Cc}\p{Cf}]/u,
-    /(?:~~~|```|[<>]|^\s*(?:user|assistant|system|developer|agent|tool|reasoning)\s*:)/im,
-    /(?:^|[^a-z0-9])(?:passwords?|passphrases?|passwd|pwd|credentials?|(?:client)?secrets?|(?:access|refresh|id)?tokens?|bearer|authorization|cookie|private[ _-]?key|api[ _-]?key|access[ _-]?key|connection[ _-]?string|signature|webhook|otp|verification code|recovery code|confidential|internal only|do not share)(?![a-z0-9])/i,
-    /(?:gh[pousr]_|github_pat_|AKIA|ASIA[A-Z0-9]|sk-|xox[baprs]-|eyJ[A-Za-z0-9_-]+\.|-----BEGIN|[a-z0-9_+/=-]{32,}|(?:\d[ -]?){12,})/i,
-    /(?:https?:|ftp:|file:|www\.|@|[?&]\w+=|[a-z]:[\\/]|\\\\|\/(?:home|users|mnt|etc|var)\/)/i,
-    /(?:[{};=]|\$\w|\w+\([^)]*\)|^\s*(?:import|export|def|class|function|const|let|var|return|SELECT|INSERT|UPDATE|git|npm|pip|curl|python|powershell|pwsh|echo|node|docker|sudo|bash|ssh)\s|^\s{4}\S|^\s*[-+]{3})/im,
-];
-
-function plain(value, owner) {
-    if (typeof value !== "string" || value.length > 70000 || !value.isWellFormed()) return "";
-    const normalized = value.replace(/\r\n?/g, "\n").replace(existingLabels, "")
-        .replace(/\[([^\]\n]+)\]\(https:\/\/github\.com\/([\w-]+)\/[\w.-]+\/(?:issues|pull)\/\d+\)/gi,
-            (link, label, org) => org.toLowerCase() === owner.toLowerCase() ? label : link);
-    const canonical = normalized.normalize("NFKC");
-    const scan = canonical.replace(/\n/g, " ");
-    if (unsafe[0].test(scan) || unsafe.slice(1).some(re => re.test(canonical) || re.test(scan))) return "";
-    const text = normalized.replace(/`[^`\n]+`/g, "[omitted]").replace(/\*\*/g, "").trim();
-    if (text.includes("`") || !/[\p{L}\p{N}]/u.test(text.replaceAll("[omitted]", ""))) return "";
-    return text.replace(existingLabels, "");
+function plain(value) {
+    return visibleText(value).replace(existingLabels, "");
 }
 
 function split(text, slug) {
@@ -224,7 +206,7 @@ export function observe(enabled, checkScope, deliver, sessionId, settings,
                 const source = direct ? run : sessionId === project && sourceFor(turn.eventId, turn.time, true);
                 if (source) turn.calls.set(tool.toolCallId, { name: tool.name, source, time });
             }
-            if (direct && (!d.toolRequests?.length || d.phase === "commentary")) send(run, plain(d.content, settings.owner), time);
+            if (direct && (!d.toolRequests?.length || d.phase === "commentary")) send(run, plain(d.content), time);
         } else if (event.type === "tool.execution_start") {
             const call = turn.calls.get(d.toolCallId);
             if (!call || call.started || time < call.time || call.name !== d.toolName || !native(d)) {
@@ -232,7 +214,7 @@ export function observe(enabled, checkScope, deliver, sessionId, settings,
                 return;
             }
             call.started = time;
-            if (call.name === "publish_chat_update") call.text = plain(d.arguments?.message, settings.owner);
+            if (call.name === "publish_chat_update") call.text = plain(d.arguments?.message);
             else if (direct && call.source === run) turn.completion = d.toolCallId;
         } else if (event.type === "tool.execution_complete") {
             const call = turn.calls.get(d.toolCallId);
@@ -242,7 +224,7 @@ export function observe(enabled, checkScope, deliver, sessionId, settings,
             } else if (turn.completion === d.toolCallId) turn.completion = undefined;
         } else if (event.type === "session.task_complete" && direct && turn.completion && d.success === true) {
             turn.completion = undefined;
-            send(run, plain(d.summary, settings.owner), time);
+            send(run, plain(d.summary), time);
         }
     };
 }
