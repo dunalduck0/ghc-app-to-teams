@@ -99,6 +99,35 @@ function directProjectInput(sessionId, d, project) {
     }
 }
 
+const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+
+function coordinatorInput(d, project, run) {
+    const host = d.transformedContent;
+    if (!project || typeof host !== "string" || typeof d.content !== "string" ||
+        ![d.messageId, d.interactionId, d.parentAgentTaskId].every(id => typeof id === "string" && id.trim()) ||
+        d.isAutopilotContinuation || !host.includes("<system_notification>") ||
+        /(?:app_user_message_source_json|forwarded_user_message(?:_source)?_json)/i.test(host) ||
+        /(?:cross_session_message|app_user_message_source_json|forwarded_user_message(?:_source)?_json)/i.test(d.content)) return;
+    if (d.delivery === "steering") {
+        if (run?.coordinated && run.interactionId === d.interactionId && run.parent === d.parentAgentTaskId &&
+            run.messageId !== d.messageId && /^agent-chat-/.test(d.source) && uuid.test(d.source.slice(11)) &&
+            host.includes("<system_reminder>") && !host.includes("<cross_session_message>")) return "continue";
+        return;
+    }
+    if (d.delivery !== "idle" || d.turnId !== "0" || d.hasSubmittedTask !== true) return;
+    if (d.source === "agent-coordinator-results") {
+        if (d.content.includes("<system_notification>") && !host.includes("<cross_session_message>")) return "start";
+        return;
+    }
+    const child = d.source.slice(6);
+    if (!d.source.startsWith("agent-") || !uuid.test(child) || child === project || d.content.includes("<system_notification>") ||
+        !host.includes("<system_reminder>") || host.match(/<\/?cross_session_message\b/gi)?.length !== 2) return;
+    const header = /<cross_session_message>([^<]+)<\/cross_session_message>/.exec(host)?.[1];
+    if (header && /^from_session_id:\s*(\S+)\s*$/m.exec(header)?.[1] === child &&
+        /^source_tool_call_id:\s*\S+\s*$/m.test(header) &&
+        /^assignment_id:\s*assignment:([^:\s]+):call_\S+\s*$/m.exec(header)?.[1] === project) return "start";
+}
+
 export function observe(enabled, checkScope, deliver, sessionId, settings,
     diagnostic = code => console.error(`ghc-app-to-teams: ${code}`)) {
     const project = settings.project?.sessionId;
@@ -112,21 +141,23 @@ export function observe(enabled, checkScope, deliver, sessionId, settings,
     }
     const warn = () => diagnostic("delivery-failed");
 
-    function sourceFor(id, time, publicationOnly = false) {
+    function sourceFor(id, time, projectOnly = false) {
         const epoch = enabled();
         if (!epoch || time <= epoch) return note("skip-inactive");
-        return { id, epoch, publicationOnly, scope: checkScope().catch(() => { diagnostic("scope-failed"); return null; }) };
+        return { id, epoch, projectOnly, scope: checkScope().catch(() => { diagnostic("scope-failed"); return null; }) };
     }
 
     function send(source, text, time) {
         if (!text) return note("skip-content");
-        const key = createHash("sha256").update(source.id).update("\0").update(text).digest("hex");
+        const comparable = source.coordinated && !text.includes("`")
+            ? text.trim().replace(/\*\*([^*\n]+)\*\*/g, "$1").replace(/\s+/g, " ") : text;
+        const key = createHash("sha256").update(source.id).update("\0").update(comparable).digest("hex");
         if (seen.has(key)) return note("skip-duplicate");
         seen.add(key);
         if (seen.size > 512) seen.delete(seen.values().next().value);
         queue = queue.then(async () => {
             const allowed = await source.scope;
-            if (!allowed || ((source.publicationOnly || source.parentedProject) && allowed.key !== project)) return note("skip-scope");
+            if (!allowed || ((source.projectOnly || source.parentedProject) && allowed.key !== project)) return note("skip-scope");
             for (const part of split(text, allowed.slug)) {
                 if (enabled() !== source.epoch || Date.now() - time > 120000) return note("skip-inactive");
                 const current = await checkScope();
@@ -147,7 +178,25 @@ export function observe(enabled, checkScope, deliver, sessionId, settings,
             run = turn = undefined;
             return;
         }
-        // A wakeup is not user authority. Only the Project's explicit publication path survives.
+        // Steering does not replace the initiating message identity in the SDK.
+        if (sessionId === project && event.type === "user.message" && !event.ephemeral &&
+            !event.hidden && !d.hidden && !event.system && !d.isHidden && typeof d.source === "string") {
+            const action = coordinatorInput(d, project, run);
+            if (action === "continue") return;
+            if (action === "start") {
+                run = sourceFor(d.messageId, time, true);
+                if (run) {
+                    Object.assign(run, { coordinated: true, messageId: d.messageId, interactionId: d.interactionId,
+                        parent: d.parentAgentTaskId, firstTurn: d.turnId });
+                    if (turn?.id === d.turnId && turn.interactionId === d.interactionId) {
+                        turn.run = run;
+                        run.firstTurn = undefined;
+                    }
+                    note("project-results");
+                }
+                return;
+            }
+        }
         if (event.type === "system.notification" && run) note("reset-notification");
         if (event.type === "system.notification" || event.type === "user.message") run = undefined;
         if (event.hidden || d.hidden || event.system || d.isHidden) return;
@@ -166,20 +215,21 @@ export function observe(enabled, checkScope, deliver, sessionId, settings,
                 run.firstTurn = d.turnId;
             }
             if (turn && (d.turnId === undefined || d.turnId === turn.id)) {
-                turn.direct = run;
+                turn.run = run;
                 turn.completion = undefined;
                 if (run) run.firstTurn = undefined;
             }
             return;
         }
         if (event.type === "assistant.turn_start") {
-            if (run?.firstTurn !== undefined && run.firstTurn !== d.turnId) {
+            if ((run?.firstTurn !== undefined && run.firstTurn !== d.turnId) ||
+                (run?.coordinated && run.interactionId !== d.interactionId)) {
                 note("skip-turn");
                 run = undefined;
             }
             if (run) run.firstTurn = undefined;
             turn = d.turnId
-                ? { id: d.turnId, eventId: event.id, time, direct: run, calls: new Map() } : undefined;
+                ? { id: d.turnId, eventId: event.id, time, interactionId: d.interactionId, run, calls: new Map() } : undefined;
             return;
         }
         if (!turn || time < turn.time || (d.turnId !== undefined && d.turnId !== turn.id)) {
@@ -187,26 +237,33 @@ export function observe(enabled, checkScope, deliver, sessionId, settings,
             return;
         }
         if (event.type === "assistant.turn_end") {
-            if (run === turn.direct && !turn.continues) run = undefined;
+            if (run && run === turn.run && (run.coordinated ? turn.answered : !turn.continues)) run = undefined;
             turn = undefined;
             return;
         }
         if (event.ephemeral || d.fusion) return;
         // Optional identifiers narrow a live root turn, never override a mismatch.
-        const direct = run && run === turn.direct;
+        const active = run && run === turn.run;
+        const direct = active && !run.coordinated;
         if (event.type === "assistant.message" && d.messageId &&
             [undefined, "final", "final_answer", "commentary", "response"].includes(d.phase)) {
             if (direct && (run.parentedProject || d.originatingMessageId !== undefined) &&
                 d.originatingMessageId !== run.messageId) return note("skip-origin");
             if (d.toolRequests !== undefined && !Array.isArray(d.toolRequests)) return;
+            const coordinated = active && run.coordinated && d.turnId === turn.id &&
+                d.interactionId === run.interactionId && d.originatingMessageId === run.messageId;
             if (direct && d.toolRequests?.length) turn.continues = true;
             for (const tool of d.toolRequests ?? []) {
                 if (!tool?.toolCallId || !native(tool) || turn.calls.has(tool.toolCallId)) continue;
                 if (tool.name !== "publish_chat_update" && !(direct && tool.name === "task_complete")) continue;
-                const source = direct ? run : sessionId === project && sourceFor(turn.eventId, turn.time, true);
+                const source = active ? run : sessionId === project && sourceFor(turn.eventId, turn.time, true);
                 if (source) turn.calls.set(tool.toolCallId, { name: tool.name, source, time });
             }
             if (direct && (!d.toolRequests?.length || d.phase === "commentary")) send(run, plain(d.content), time);
+            if (coordinated && d.phase === "final_answer" && !d.toolRequests?.length && !d.serverTools?.items?.length) {
+                turn.answered = true;
+                send(run, plain(d.content), time);
+            }
         } else if (event.type === "tool.execution_start") {
             const call = turn.calls.get(d.toolCallId);
             if (!call || call.started || time < call.time || call.name !== d.toolName || !native(d)) {
