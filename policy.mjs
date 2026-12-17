@@ -96,53 +96,61 @@ function native(event) {
 }
 
 // The desktop Project also stamps direct human turns with a telemetry parent.
-// Only accept an app envelope added by the host, never one in displayed input.
+// A system_notification can accompany the host envelope in transformed input.
+// Displayed notifications and actual wakeup events are rejected separately.
 function directProjectInput(sessionId, d, project) {
     if (!project || sessionId !== project || d.source !== undefined || d.hasSubmittedTask !== true ||
         d.delivery !== "idle" || d.turnId !== "0" || d.parentAgentTaskId === project ||
         ![d.parentAgentTaskId, d.interactionId, d.messageId].every(id => typeof id === "string" && id.trim()) ||
-        typeof d.transformedContent !== "string" || /app_user_message_source_json/i.test(d.content) ||
-        /<(?:cross_session_message|forwarded_user_message(?:_source)?_json|system_notification)\b/i.test(d.transformedContent)) return false;
+        typeof d.transformedContent !== "string" || !d.content.trim() || /app_user_message_source_json/i.test(d.content) ||
+        /<(?:cross_session_message|forwarded_user_message(?:_source)?_json)\b/i.test(d.transformedContent)) return false;
     const marker = /<app_user_message_source_json>([^<]+)<\/app_user_message_source_json>/.exec(d.transformedContent);
-    if (!marker) return false;
+    if (!marker || d.transformedContent.match(/<\/?app_user_message_source_json\b/gi)?.length !== 2) return false;
     try {
         const source = JSON.parse(marker[1]);
-        return source !== null && typeof source === "object" && !Array.isArray(source) && Object.keys(source).length > 0;
+        return typeof source?.id === "string" &&
+            /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(source.id) &&
+            Number.isSafeInteger(source.revision) && source.revision >= 0;
     } catch (error) {
         if (error instanceof SyntaxError) return false;
         throw error;
     }
 }
 
-export function observe(enabled, checkScope, deliver, sessionId, settings) {
+export function observe(enabled, checkScope, deliver, sessionId, settings,
+    diagnostic = code => console.error(`ghc-app-to-teams: ${code}`)) {
     const project = settings.project?.sessionId;
     const joined = Date.now();
     let run;
     let turn;
     let queue = Promise.resolve();
     const seen = new Set();
-    const warn = () => console.error("ghc-app-to-teams: skipped or failed; no retry.");
+    function note(code) {
+        if (sessionId === project) diagnostic(code);
+    }
+    const warn = () => diagnostic("delivery-failed");
 
     function sourceFor(id, time, publicationOnly = false) {
         const epoch = enabled();
-        if (!epoch || time <= epoch) return;
-        return { id, epoch, publicationOnly, scope: checkScope().catch(() => { warn(); return null; }) };
+        if (!epoch || time <= epoch) return note("skip-inactive");
+        return { id, epoch, publicationOnly, scope: checkScope().catch(() => { diagnostic("scope-failed"); return null; }) };
     }
 
     function send(source, text, time) {
-        if (!text) return;
+        if (!text) return note("skip-content");
         const key = createHash("sha256").update(source.id).update("\0").update(text).digest("hex");
-        if (seen.has(key)) return;
+        if (seen.has(key)) return note("skip-duplicate");
         seen.add(key);
         if (seen.size > 512) seen.delete(seen.values().next().value);
         queue = queue.then(async () => {
             const allowed = await source.scope;
-            if (!allowed || ((source.publicationOnly || source.parentedProject) && allowed.key !== project)) return;
+            if (!allowed || ((source.publicationOnly || source.parentedProject) && allowed.key !== project)) return note("skip-scope");
             for (const part of split(text, allowed.slug)) {
-                if (enabled() !== source.epoch || Date.now() - time > 120000) return;
+                if (enabled() !== source.epoch || Date.now() - time > 120000) return note("skip-inactive");
                 const current = await checkScope();
-                if (!current || current.key !== allowed.key || current.slug !== allowed.slug) return;
+                if (!current || current.key !== allowed.key || current.slug !== allowed.slug) return note("skip-scope");
                 await deliver(part, source.epoch);
+                note("delivery-helper-ok");
             }
         }).catch(warn);
     }
@@ -158,17 +166,19 @@ export function observe(enabled, checkScope, deliver, sessionId, settings) {
             return;
         }
         // A wakeup is not user authority. Only the Project's explicit publication path survives.
+        if (event.type === "system.notification" && run) note("reset-notification");
         if (event.type === "system.notification" || event.type === "user.message") run = undefined;
         if (event.hidden || d.hidden || event.system || d.isHidden) return;
         if (event.type === "user.message") {
             if (event.ephemeral || (d.messageId !== undefined && (typeof d.messageId !== "string" || !d.messageId)) ||
                 (d.source !== "user" && !(d.source === undefined && d.hasSubmittedTask === true)) ||
                 d.causalDependencies || d.isAutopilotContinuation || d.hasSubmittedTask === false ||
-                typeof d.content !== "string" || /<(?:cross_session_message|system_notification|system_reminder|forwarded_user_message_json)\b/i.test(d.content)) return;
+                typeof d.content !== "string" || /<\/?(?:cross_session_message|system_notification|system_reminder|app_user_message_source_json|forwarded_user_message(?:_source)?_json)\b/i.test(d.content)) return note("skip-input");
             const parentedProject = d.parentAgentTaskId !== undefined;
-            if (parentedProject && !directProjectInput(sessionId, d, project)) return;
+            if (parentedProject && !directProjectInput(sessionId, d, project)) return note("skip-provenance");
             run = sourceFor(d.messageId ?? event.id, time);
             if (run) {
+                note("direct-input");
                 run.parentedProject = parentedProject;
                 run.messageId = d.messageId;
                 run.firstTurn = d.turnId;
@@ -181,13 +191,19 @@ export function observe(enabled, checkScope, deliver, sessionId, settings) {
             return;
         }
         if (event.type === "assistant.turn_start") {
-            if (run?.firstTurn !== undefined && run.firstTurn !== d.turnId) run = undefined;
+            if (run?.firstTurn !== undefined && run.firstTurn !== d.turnId) {
+                note("skip-turn");
+                run = undefined;
+            }
             if (run) run.firstTurn = undefined;
             turn = d.turnId
                 ? { id: d.turnId, eventId: event.id, time, direct: run, calls: new Map() } : undefined;
             return;
         }
-        if (!turn || time < turn.time || (d.turnId !== undefined && d.turnId !== turn.id)) return;
+        if (!turn || time < turn.time || (d.turnId !== undefined && d.turnId !== turn.id)) {
+            if (run && event.type === "assistant.message") note("skip-turn");
+            return;
+        }
         if (event.type === "assistant.turn_end") {
             if (run === turn.direct && !turn.continues) run = undefined;
             turn = undefined;
@@ -199,7 +215,7 @@ export function observe(enabled, checkScope, deliver, sessionId, settings) {
         if (event.type === "assistant.message" && d.messageId &&
             [undefined, "final", "final_answer", "commentary", "response"].includes(d.phase)) {
             if (direct && (run.parentedProject || d.originatingMessageId !== undefined) &&
-                d.originatingMessageId !== run.messageId) return;
+                d.originatingMessageId !== run.messageId) return note("skip-origin");
             if (d.toolRequests !== undefined && !Array.isArray(d.toolRequests)) return;
             if (direct && d.toolRequests?.length) turn.continues = true;
             for (const tool of d.toolRequests ?? []) {

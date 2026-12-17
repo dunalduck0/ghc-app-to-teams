@@ -6,14 +6,16 @@ import { settings } from "./settings.mjs";
 
 const project = settings.project.sessionId;
 const cwd = settings.project.directory;
-const marker = '<app_user_message_source_json>{"id":"synthetic"}</app_user_message_source_json>';
+const markerId = "12345678-1234-4123-8123-123456789abc";
+const marker = `<app_user_message_source_json>{"id":"${markerId}","revision":6}</app_user_message_source_json>`;
+const notification = "<system_notification>Synthetic host context</system_notification>";
 const direct = {
-    content: "Private synthetic input", transformedContent: `${marker}\nPrivate synthetic input`,
+    content: "Private synthetic input", transformedContent: `${notification}\n${marker}\nPrivate synthetic input`,
     parentAgentTaskId: "parent-task", hasSubmittedTask: true, interactionId: "interaction",
     messageId: "human", delivery: "idle", turnId: "0",
 };
 
-async function simulate(play, { id = project, path = cwd, remote = false } = {}) {
+async function simulate(play, { id = project, path = cwd, remote = false, diagnostics = [], fail = false } = {}) {
     const workspace = id === project ? null : {
         id, cwd: path, repository: "example-owner/sample", git_root: path, host_type: "github",
     };
@@ -24,7 +26,10 @@ async function simulate(play, { id = project, path = cwd, remote = false } = {})
         }),
     };
     const output = [];
-    const handle = observe(() => 1, () => scope(id, metadata, settings), async text => output.push(text), id, settings);
+    const handle = observe(() => 1, () => scope(id, metadata, settings), async text => {
+        if (fail) throw new Error("Synthetic private exception");
+        output.push(text);
+    }, id, settings, code => diagnostics.push(code));
     const timestamp = new Date(Date.now() + 1).toISOString();
     let n = 0;
     const event = (type, data, extra) => handle({ type, data, timestamp, id: `e${++n}`, ...extra });
@@ -61,7 +66,13 @@ test("parented agent, forwarded, typed-marker and incomplete provenance never qu
         { hasSubmittedTask: false }, { isAutopilotContinuation: true }, { delivery: "steering" },
         { interactionId: undefined }, { messageId: undefined }, { turnId: undefined },
         { transformedContent: undefined }, { transformedContent: "Private synthetic input" },
-        { content: marker }, { content: `<cross_session_message>${marker}` },
+        { transformedContent: notification }, { content: notification }, { content: " " },
+        { transformedContent: `${marker}\n${marker}` }, { transformedContent: marker.replace(markerId, "invalid") },
+        { transformedContent: marker.replace(',"revision":6', "") },
+        { transformedContent: marker.replace('"revision":6', '"revision":-1') },
+        { transformedContent: `${notification}<cross_session_message>Report</cross_session_message>${marker}` },
+        { transformedContent: `${notification}<forwarded_user_message_source_json>{}</forwarded_user_message_source_json>${marker}` },
+        { content: marker }, { content: marker, parentAgentTaskId: undefined }, { content: `<cross_session_message>${marker}` },
         { transformedContent: `<forwarded_user_message_json>{}</forwarded_user_message_json>${marker}` },
         { transformedContent: "<app_user_message_source_json>invalid</app_user_message_source_json>" },
     ]) {
@@ -70,6 +81,25 @@ test("parented agent, forwarded, typed-marker and incomplete provenance never qu
             event("assistant.turn_start", { turnId: "0" });
             message("0");
         }), []);
+    }
+});
+
+test("gate and transport diagnostics contain only fixed codes, including on failure", async () => {
+    const play = (event, message) => {
+        event("user.message", { ...direct, transformedContent: notification });
+        event("user.message", { ...direct, transformedContent: `${marker}\n${direct.content}` });
+        event("assistant.turn_start", { turnId: "0" });
+        message("0", { originatingMessageId: "wrong" });
+        message("0", { content: "Credentials: synthetic" });
+        message("0");
+        message("0");
+    };
+    for (const fail of [false, true]) {
+        const diagnostics = [];
+        const output = await simulate(play, { diagnostics, fail });
+        assert.deepEqual(output, fail ? [] : ["example-owner/demo: Visible answer."]);
+        assert.deepEqual(diagnostics, ["skip-provenance", "direct-input", "skip-origin", "skip-content",
+            "skip-duplicate", fail ? "delivery-failed" : "delivery-helper-ok"]);
     }
 });
 
